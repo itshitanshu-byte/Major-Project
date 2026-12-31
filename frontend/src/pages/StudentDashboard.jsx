@@ -1,7 +1,17 @@
-import React, { useState } from "react";
-import axios from "axios";
+import React, { useState, useEffect } from "react";
+import { apiClient, extractErrorMessage } from "../utils/api";
+import { escapeHtml, sanitizeHtml } from "../utils/sanitize";
 import { getVideoRecommendation } from "../data/videoRecommendations";
 import { getTopicsForSubject, getOfflineQuizQuestions } from "../data/quizBank";
+import AnalyticsCharts from "../components/student/AnalyticsCharts";
+import StudyPlannerTab from "../components/student/StudyPlannerTab";
+import GoalsTab from "../components/student/GoalsTab";
+import AttendanceTab from "../components/student/AttendanceTab";
+import AssignmentsTab from "../components/student/AssignmentsTab";
+import ExamsTab from "../components/student/ExamsTab";
+import PortfolioTab from "../components/student/PortfolioTab";
+import CareerTab from "../components/student/CareerTab";
+import NotificationsTab from "../components/student/NotificationsTab";
 
 const REMEDIAL_GUIDES = {
   "Mathematics - I": {
@@ -67,10 +77,21 @@ const DEFAULT_GUIDE = {
   resources: "NPTEL Courses, GeeksforGeeks, textbooks recommended in your syllabus."
 };
 
-function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, showBrutalAlert }) {
+function StudentDashboard({ student, handleLogout, handleOpenSettings, aiConfigured, showBrutalAlert }) {
   const [activeTab, setActiveTab] = useState("overview");
   const [aiReport, setAiReport] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
+  const [overviewData, setOverviewData] = useState(null);
+  const [structuredRecords, setStructuredRecords] = useState([]);
+
+  useEffect(() => {
+    apiClient.get("/students/overview")
+      .then((res) => setOverviewData(res.data))
+      .catch(() => {});
+    apiClient.get("/students/academic-records")
+      .then((res) => setStructuredRecords(res.data?.records || []))
+      .catch(() => {});
+  }, []);
 
   const initialSubject = student.weakSubjects && student.weakSubjects.length > 0 ? student.weakSubjects[0].name : "Operating Systems";
   const [selectedVideoSubject, setSelectedVideoSubject] = useState(initialSubject);
@@ -120,57 +141,19 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // Robust Multi-tier Nvidia AI Caller (Bypasses Browser CORS)
-  const callNvidiaAI = async ({ apiKey, messages, model, temperature, max_tokens }) => {
-    // 1. Try local server-side proxy (/api/ai/chat)
-    try {
-      const res = await axios.post("/api/ai/chat", {
-        apiKey,
-        model: model || "meta/llama-3.1-70b-instruct",
-        messages,
-        temperature,
-        max_tokens
-      });
-      if (res.data && res.data.choices && res.data.choices[0]) {
-        return res.data.choices[0].message.content;
-      }
-    } catch (err1) {
-      console.warn("Backend /api/ai/chat proxy notice:", err1.message);
-    }
-
-    // 2. Try Vite /nvidia-api dev proxy
-    try {
-      const res = await axios.post("/nvidia-api/v1/chat/completions", {
-        model: model || "meta/llama-3.1-70b-instruct",
-        messages,
-        temperature,
-        max_tokens
-      }, {
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        }
-      });
-      if (res.data && res.data.choices && res.data.choices[0]) {
-        return res.data.choices[0].message.content;
-      }
-    } catch (err2) {
-      console.warn("Vite /nvidia-api proxy notice:", err2.message);
-    }
-
-    // 3. Fallback direct call
-    const res = await axios.post("https://integrate.api.nvidia.com/v1/chat/completions", {
+  // Backend-only Nvidia AI proxy call (keeps API keys off the client)
+  const callNvidiaAI = async ({ messages, model, temperature, max_tokens }) => {
+    const res = await apiClient.post("/ai/chat", {
       model: model || "meta/llama-3.1-70b-instruct",
       messages,
       temperature,
       max_tokens
-    }, {
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json"
-      }
     });
-    return res.data.choices[0].message.content;
+    const content = res.data?.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error("Empty response received from AI provider.");
+    }
+    return content;
   };
 
   // Start AI Quiz
@@ -178,23 +161,20 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
     const activeTopic = customTopicInput.trim() || quizTopic || "Core Concepts";
     setQuizAiLoading(true);
 
-    if (!apiKey) {
-      setTimeout(() => {
-        const fallbackQs = getOfflineQuizQuestions(quizSubject, activeTopic);
-        setQuizQuestions(fallbackQs);
-        setQuizCurrentIndex(0);
-        setQuizScore(0);
-        setQuizSelectedOption(null);
-        setQuizIsAnswered(false);
-        setQuizState("playing");
-        setQuizAiLoading(false);
-      }, 500);
+    if (!aiConfigured) {
+      const fallbackQs = getOfflineQuizQuestions(quizSubject, activeTopic);
+      setQuizQuestions(fallbackQs);
+      setQuizCurrentIndex(0);
+      setQuizScore(0);
+      setQuizSelectedOption(null);
+      setQuizIsAnswered(false);
+      setQuizState("playing");
+      setQuizAiLoading(false);
       return;
     }
 
     try {
       const content = await callNvidiaAI({
-        apiKey,
         model: "meta/llama-3.1-70b-instruct",
         messages: [
           {
@@ -230,6 +210,9 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
       console.warn("AI Quiz generation fallback:", err.message);
       const fallbackQs = getOfflineQuizQuestions(quizSubject, activeTopic);
       setQuizQuestions(fallbackQs);
+      if (showBrutalAlert) {
+        showBrutalAlert(`Live AI quiz generation unavailable (${extractErrorMessage(err)}). Loaded offline question bank instead.`);
+      }
     } finally {
       setQuizCurrentIndex(0);
       setQuizScore(0);
@@ -262,37 +245,34 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
 
   const handleTriggerAI = async () => {
     setAiLoading(true);
-    if (!apiKey) {
-      setTimeout(() => {
-        setAiReport(generateLocalRemedialReport(student));
-        setAiLoading(false);
-      }, 800);
+    if (!aiConfigured) {
+      setAiReport(generateLocalRemedialReport(student));
+      setAiLoading(false);
       return;
     }
 
     try {
-      let docText = `Tenth Grade: ${student.marks.tenth.score}% (${student.marks.tenth.board})\n`;
-      if (student.timeline.twelfth) {
-        docText += `Twelfth Grade: ${student.marks.twelfth.score}% (${student.marks.twelfth.board})\n`;
+      let docText = `Tenth Grade: ${student.marks.tenth?.score ?? "N/A"}% (${student.marks.tenth?.board || "N/A"})\n`;
+      if (student.timeline?.twelfth) {
+        docText += `Twelfth Grade: ${student.marks.twelfth?.score ?? "N/A"}% (${student.marks.twelfth?.board || "N/A"})\n`;
       }
-      if (student.timeline.diploma) {
-        docText += `Diploma: ${student.marks.diploma.score}% in ${student.marks.diploma.stream}. Declared weakness: ${student.marks.diploma.weak}\n`;
+      if (student.timeline?.diploma) {
+        docText += `Diploma: ${student.marks.diploma?.score ?? "N/A"}% in ${student.marks.diploma?.stream || "N/A"}. Declared weakness: ${student.marks.diploma?.weak || "None"}\n`;
       }
       docText += `B.Tech Semester Records:\n`;
-      student.marks.btech.forEach(s => {
+      (student.marks.btech || []).forEach(s => {
         docText += `- Sem ${s.sem}:\n`;
-        s.subjects.forEach(sub => {
+        (s.subjects || []).forEach(sub => {
           docText += `  * ${sub.name}: ${sub.score}/100\n`;
         });
       });
 
       const content = await callNvidiaAI({
-        apiKey,
         model: "meta/llama-3.1-70b-instruct",
         messages: [
           {
             role: "system",
-            content: "You are evalX academic cognitive guidance assistant. Analyze student marks and compile a highly structured, encouraging, and detailed academic remediation report. Identify weak subjects specifically. Highlight key topics they should review, advise actionable study actions, and recommend high quality online resources and YouTube lecture channels. Output in clean HTML formatting (h4, p, ul, li, strong) suitable for direct div rendering."
+            content: "You are evalX academic cognitive guidance assistant. Analyze student marks and compile a highly structured, encouraging, and detailed academic remediation report. Identify weak subjects specifically. Highlight key topics they should review, advise actionable study actions, and recommend high quality online resources and YouTube lecture channels. Never invent marks or records. Output in clean HTML formatting (h4, p, ul, li, strong) suitable for direct div rendering."
           },
           {
             role: "user",
@@ -303,20 +283,21 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
         max_tokens: 1200
       });
 
-      let html = content.replace(/```html/g, "").replace(/```/g, "").trim();
+      const safeHtml = sanitizeHtml(content.replace(/```html/gi, "").replace(/```/g, "").trim());
       setAiReport(`
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1rem; display:flex; justify-content:space-between; align-items:center;">
           <span class="badge badge-success">✨ Verified Nvidia AI Inference</span>
           <span style="font-size:0.75rem; color:var(--text-muted);">Model: Llama 3.1 70B</span>
         </div>
-        <div class="ai-report-body">${html}</div>
+        <div class="ai-report-body">${safeHtml}</div>
       `);
     } catch (error) {
+      const errMsg = escapeHtml(extractErrorMessage(error, "AI service unavailable."));
       setAiReport(`
         <div class="glass-card" style="border-color:rgba(239,68,68,0.3); background:rgba(239,68,68,0.05); margin-bottom:1rem;">
-          <h4 style="color:var(--color-danger)">⚠️ Nvidia API connection failed</h4>
+          <h4 style="color:var(--color-danger)">⚠️ Nvidia AI request failed</h4>
           <p class="text-secondary mt-1" style="font-size:0.85rem;">
-            Failed to connect to Nvidia NIM servers: "${error.message}". Falling back to local engine:
+            ${errMsg} Showing local rule-based fallback report instead:
           </p>
         </div>
         ${generateLocalRemedialReport(student)}
@@ -327,6 +308,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
   };
 
   const generateLocalRemedialReport = (st) => {
+    const safeName = escapeHtml(st.name);
     if (st.weakSubjects.length === 0) {
       return `
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1rem;">
@@ -350,21 +332,21 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
       guidesHtml += `
         <div class="glass-card mb-4" style="border-color: rgba(245, 158, 11, 0.15); background:rgba(0,0,0,0.15); margin-bottom:1rem;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <h4 style="color:var(--color-warning);">${weak.name}</h4>
-            <span class="badge badge-danger">📺 YouTube Lecture: ${videoObj.channel}</span>
+            <h4 style="color:var(--color-warning);">${escapeHtml(weak.name)}</h4>
+            <span class="badge badge-danger">📺 YouTube Lecture: ${escapeHtml(videoObj.channel)}</span>
           </div>
-          <p style="font-size:0.85rem; color:#f87171;" class="mt-1">Flag: ${weak.reason}</p>
+          <p style="font-size:0.85rem; color:#f87171;" class="mt-1">Flag: ${escapeHtml(weak.reason)}</p>
           <div class="mt-3">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Core Subtopics:</strong>
-            <p style="font-size:0.9rem;" class="mt-1">${guideObj.focus}</p>
+            <p style="font-size:0.9rem;" class="mt-1">${escapeHtml(guideObj.focus)}</p>
           </div>
           <div class="mt-2">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Weekly Action Steps:</strong>
-            <p style="font-size:0.9rem;" class="mt-1">${guideObj.guide}</p>
+            <p style="font-size:0.9rem;" class="mt-1">${escapeHtml(guideObj.guide)}</p>
           </div>
           <div class="mt-2">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Recommended Video Tutorial:</strong>
-            <p style="font-size:0.85rem; color:var(--color-secondary);" class="mt-1">▶️ <strong>${videoObj.title}</strong> by ${videoObj.channel}</p>
+            <p style="font-size:0.85rem; color:var(--color-secondary);" class="mt-1">▶️ <strong>${escapeHtml(videoObj.title)}</strong> by ${escapeHtml(videoObj.channel)}</p>
           </div>
         </div>
       `;
@@ -373,9 +355,9 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
     return `
       <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1.5rem; display:flex; justify-content:space-between; align-items:center;">
         <span class="badge badge-secondary">🧠 evalX Local Cognitive Module</span>
-        <span style="font-size:0.75rem; color:var(--text-muted);">Simulated Nvidia Advisor</span>
+        <span style="font-size:0.75rem; color:var(--text-muted);">Offline Rule-Based Fallback</span>
       </div>
-      <h4>Remedial Study Roadmap for ${st.name}</h4>
+      <h4>Remedial Study Roadmap for ${safeName}</h4>
       <p class="mb-4">The academic analysis engine identified <strong>${st.weakSubjects.length} focus targets</strong> requiring curriculum alignment:</p>
       <div class="remedial-guides-container">${guidesHtml}</div>
     `;
@@ -446,6 +428,38 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
           <button className={`nav-item ${activeTab === "overview" ? "active" : ""}`} onClick={() => setActiveTab("overview")}>
             📊 Overview
           </button>
+          <button className={`nav-item ${activeTab === "analytics" ? "active" : ""}`} onClick={() => setActiveTab("analytics")}>
+            📈 Analytics & Charts
+          </button>
+          <button className={`nav-item ${activeTab === "planner" ? "active" : ""}`} onClick={() => setActiveTab("planner")}>
+            📅 Study Planner
+          </button>
+          <button className={`nav-item ${activeTab === "goals" ? "active" : ""}`} onClick={() => setActiveTab("goals")}>
+            🏁 Goals
+          </button>
+          <button className={`nav-item ${activeTab === "attendance" ? "active" : ""}`} onClick={() => setActiveTab("attendance")}>
+            🗓️ Attendance
+          </button>
+          <button className={`nav-item ${activeTab === "assignments" ? "active" : ""}`} onClick={() => setActiveTab("assignments")}>
+            📝 Assignments
+          </button>
+          <button className={`nav-item ${activeTab === "exams" ? "active" : ""}`} onClick={() => setActiveTab("exams")}>
+            🧪 Exams
+          </button>
+          <button className={`nav-item ${activeTab === "portfolio" ? "active" : ""}`} onClick={() => setActiveTab("portfolio")}>
+            💼 Portfolio
+          </button>
+          <button className={`nav-item ${activeTab === "career" ? "active" : ""}`} onClick={() => setActiveTab("career")}>
+            🚀 Career
+          </button>
+          <button className={`nav-item ${activeTab === "notifications" ? "active" : ""}`} onClick={() => setActiveTab("notifications")} style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span>🔔 Alerts</span>
+            {overviewData?.metrics?.unreadNotifications > 0 && (
+              <span style={{ background: "#ff0000", color: "#fff", border: "1.5px solid #000", borderRadius: "999px", padding: "0.05rem 0.45rem", fontSize: "0.68rem", fontWeight: "bold" }}>
+                {overviewData.metrics.unreadNotifications}
+              </span>
+            )}
+          </button>
           <button className={`nav-item ${activeTab === "videos" ? "active" : ""}`} onClick={() => setActiveTab("videos")} style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>🎬 Video Lectures</span>
             {student.weakSubjects && student.weakSubjects.length > 0 && (
@@ -486,6 +500,9 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
                   <h2 id="dash-college-name" style={{ fontSize: "2.2rem", marginTop: "0.35rem", textTransform: "none" }}>{student.college}</h2>
                 </div>
               </div>
+              <button className="brutal-btn" onClick={() => window.print()} style={{ background: "var(--color-yellow)", fontSize: "0.8rem", padding: "0.5rem 1rem" }}>
+                🖨️ Export Report (PDF)
+              </button>
             </div>
 
             <div className="dashboard-card-grid" style={{ marginBottom: "2.5rem" }}>
@@ -502,10 +519,35 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
               <div className="dashboard-metrics-card accent" style={{ display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center" }}>
                 <p style={{ fontSize: "0.75rem", fontWeight: "700" }}>NVIDIA AI STATUS</p>
                 <p style={{ fontFamily: "var(--font-brutal-display)", fontSize: "2.4rem", fontWeight: "900", margin: "0.5rem 0 0 0", textAlign: "center", lineHeight: 1.1 }}>
-                  {apiKey ? "ACTIVE" : "OFFLINE"}
+                  {aiConfigured ? "ACTIVE" : "OFFLINE"}
                 </p>
               </div>
             </div>
+
+            {overviewData?.metrics && (
+              <div className="dashboard-card-grid" style={{ marginBottom: "2rem" }}>
+                <div className="dashboard-metrics-card" style={{ textAlign: "center", background: "#fff" }}>
+                  <p style={{ fontSize: "0.7rem", fontWeight: 700 }}>CURRENT SGPA</p>
+                  <p style={{ fontSize: "1.9rem", fontWeight: 900, margin: 0 }}>{overviewData.metrics.currentSgpa !== null ? overviewData.metrics.currentSgpa.toFixed(2) : "—"}</p>
+                </div>
+                <div className="dashboard-metrics-card" style={{ textAlign: "center", background: "#fff" }}>
+                  <p style={{ fontSize: "0.7rem", fontWeight: 700 }}>ATTENDANCE</p>
+                  <p style={{ fontSize: "1.9rem", fontWeight: 900, margin: 0 }}>{overviewData.metrics.attendancePercentage !== null ? `${overviewData.metrics.attendancePercentage}%` : "N/A"}</p>
+                </div>
+                <div className="dashboard-metrics-card" style={{ textAlign: "center", background: "#fff" }}>
+                  <p style={{ fontSize: "0.7rem", fontWeight: 700 }}>ASSIGNMENTS DONE</p>
+                  <p style={{ fontSize: "1.9rem", fontWeight: 900, margin: 0 }}>{overviewData.metrics.completedAssignments} / {overviewData.metrics.totalAssignments}</p>
+                </div>
+                <div className="dashboard-metrics-card" style={{ textAlign: "center", background: "#fff" }}>
+                  <p style={{ fontSize: "0.7rem", fontWeight: 700 }}>UPCOMING EXAMS</p>
+                  <p style={{ fontSize: "1.9rem", fontWeight: 900, margin: 0 }}>{overviewData.metrics.upcomingExams}</p>
+                </div>
+                <div className="dashboard-metrics-card" style={{ textAlign: "center", background: "#fff" }}>
+                  <p style={{ fontSize: "0.7rem", fontWeight: 700 }}>IMPROVEMENT</p>
+                  <p style={{ fontSize: "1.9rem", fontWeight: 900, margin: 0 }}>{overviewData.metrics.improvementPercentage !== null ? `${overviewData.metrics.improvementPercentage >= 0 ? "+" : ""}${overviewData.metrics.improvementPercentage}%` : "—"}</p>
+                </div>
+              </div>
+            )}
 
             <div className="brutal-alert-strip" id="dashboard-weakness-banner" style={{ marginBottom: "2.5rem", background: student.weakSubjects.length === 0 ? "linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(6, 182, 212, 0.05) 100%)" : "linear-gradient(135deg, rgba(245, 158, 11, 0.08) 0%, rgba(239, 68, 68, 0.05) 100%)", borderColor: student.weakSubjects.length === 0 ? "rgba(16, 185, 129, 0.25)" : "rgba(245, 158, 11, 0.2)" }}>
               <div className="brutal-alert-strip-left">{student.weakSubjects.length === 0 ? "🏆" : "⚠️"}</div>
@@ -647,6 +689,23 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
           </div>
         )}
 
+        {/* PHASE 3 MODULES */}
+        {activeTab === "analytics" && (
+          <AnalyticsCharts
+            semesters={overviewData?.semesters || dataset.map((d, i) => ({ semesterNumber: i + 1, sgpa: d.val }))}
+            legacyBtech={student.marks?.btech || []}
+            structuredRecords={structuredRecords}
+          />
+        )}
+        {activeTab === "planner" && <StudyPlannerTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "goals" && <GoalsTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "attendance" && <AttendanceTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "assignments" && <AssignmentsTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "exams" && <ExamsTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "portfolio" && <PortfolioTab student={student} showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "career" && <CareerTab showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "notifications" && <NotificationsTab showBrutalAlert={showBrutalAlert} />}
+
         {/* AI TOPIC QUIZ TAB */}
         {activeTab === "quiz" && (
           <div className="dashboard-panel">
@@ -660,7 +719,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
                 </h3>
               </div>
               <span className="badge badge-primary">
-                {apiKey ? "✨ Meta Llama 70B Live" : "🧠 evalX Local Question Bank"}
+                {aiConfigured ? "✨ Meta Llama 70B Live" : "🧠 evalX Local Question Bank"}
               </span>
             </div>
 
@@ -831,7 +890,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
                         </strong>
                       </div>
                       <span className="badge badge-primary" style={{ fontSize: "0.7rem" }}>
-                        {apiKey ? "✨ Nvidia Llama 3.1 70B Active" : "🧠 Local Reasoner"}
+                        {aiConfigured ? "✨ Nvidia Llama 3.1 70B Active" : "🧠 Local Reasoner"}
                       </span>
                     </div>
 
@@ -862,7 +921,6 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
                             const q = quizQuestions[quizCurrentIndex];
                             try {
                               const deepExplanation = await callNvidiaAI({
-                                apiKey,
                                 model: "meta/llama-3.1-70b-instruct",
                                 messages: [
                                   {
@@ -879,7 +937,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
                               });
                               setAiDoubtResponse(deepExplanation);
                             } catch (e) {
-                              setAiDoubtResponse(`Concept takeaway: ${q.explanation}`);
+                              setAiDoubtResponse(`AI explanation unavailable (${extractErrorMessage(e)}). Concept takeaway: ${q.explanation}`);
                             } finally {
                               setAiDoubtLoading(false);
                             }
@@ -1289,7 +1347,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
           <div className="dashboard-panel">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
               <h3 style={{ fontSize: "1.75rem", textTransform: "none", margin: 0 }}>Nvidia Llama AI Guidance Coach</h3>
-              <button className="brutal-btn brutal-btn-accent" onClick={handleOpenSettings} style={{ fontSize: "0.75rem", padding: "0.5rem 1rem" }}>Config NIM API Key</button>
+              <button className="brutal-btn brutal-btn-accent" onClick={handleOpenSettings} style={{ fontSize: "0.75rem", padding: "0.5rem 1rem" }}>AI Engine Status</button>
             </div>
 
             <div className="ai-response-box" style={{ border: "var(--border-width) solid var(--border-brutal)", borderRadius: "16px", padding: "2rem", background: "#fff", boxShadow: "4px 4px 0 #000", minHeight: "260px", display: "flex", flexDirection: "column", justifyContent: "center" }}>
@@ -1312,7 +1370,7 @@ function StudentDashboard({ student, handleLogout, handleOpenSettings, apiKey, s
               )}
 
               {aiReport && !aiLoading && (
-                <div id="ai-result-content" dangerouslySetInnerHTML={{ __html: aiReport }} style={{ fontSize: "0.9rem", lineHeight: 1.6 }} />
+                <div id="ai-result-content" dangerouslySetInnerHTML={{ __html: sanitizeHtml(aiReport) }} style={{ fontSize: "0.9rem", lineHeight: 1.6 }} />
               )}
             </div>
           </div>

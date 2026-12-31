@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import axios from "axios";
+import { API_BASE, apiClient, clearAuthToken, getAuthToken, setAuthToken } from "./utils/api";
 import Home from "./pages/Home";
 import StudentForm from "./pages/StudentForm";
 import StudentDashboard from "./pages/StudentDashboard";
@@ -9,34 +10,44 @@ import TeacherDashboard from "./pages/TeacherDashboard";
 import AdminLogin from "./pages/AdminLogin";
 import AdminDashboard from "./pages/AdminDashboard";
 
-const API_BASE = import.meta.env.VITE_API_BASE || (typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") ? "/api" : "https://project1-1backend.onrender.com/api");
-
 function App() {
   const [currentHash, setCurrentHash] = useState(window.location.hash || "#home");
   const [studentSession, setStudentSession] = useState(null);
   const [teacherSession, setTeacherSession] = useState(null);
   const [adminSession, setAdminSession] = useState(false);
-  const [apiKey, setApiKey] = useState(localStorage.getItem("evalx_api_key") || "");
+  const [aiConfigured, setAiConfigured] = useState(false);
+  const [aiModelName, setAiModelName] = useState("meta/llama-3.1-70b-instruct");
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [modalInputKey, setModalInputKey] = useState("");
   const [dialog, setDialog] = useState(null);
-  const [backendReady, setBackendReady] = useState(false);
   const [backendWaking, setBackendWaking] = useState(true);
 
-  // Wake up backend on page load
+  const checkAiStatus = async () => {
+    try {
+      const res = await apiClient.get("/ai/status");
+      setAiConfigured(Boolean(res.data?.configured));
+      if (res.data?.defaultModel) setAiModelName(res.data.defaultModel);
+    } catch {
+      setAiConfigured(false);
+    }
+  };
+
+  // Wake up backend and check server-side AI configuration on load
   useEffect(() => {
     const wakeBackend = async () => {
       try {
-        const healthUrl = API_BASE === "/api" ? "/health" : `${API_BASE.replace('/api', '')}/health`;
-        await axios.get(healthUrl, { timeout: 8000 });
-        setBackendReady(true);
+        const healthUrl = API_BASE === "/api" ? "/health" : `${API_BASE.replace(/\/api$/, "")}/health`;
+        const res = await axios.get(healthUrl, { timeout: 8000 });
+        if (typeof res.data?.aiConfigured === "boolean") {
+          setAiConfigured(res.data.aiConfigured);
+        }
       } catch {
-        setBackendReady(true); // proceed anyway
+        setAiConfigured(false);
       } finally {
         setBackendWaking(false);
       }
     };
     wakeBackend();
+    checkAiStatus();
   }, []);
 
   useEffect(() => {
@@ -45,25 +56,50 @@ function App() {
     };
     window.addEventListener("hashchange", handleHashChange);
 
+    // Clear any legacy plaintext API key from localStorage
+    try {
+      localStorage.removeItem("evalx_api_key");
+    } catch {
+      // ignore
+    }
+
+    const token = getAuthToken();
     const savedStudent = sessionStorage.getItem("evalx_sess_student");
     const savedTeacher = sessionStorage.getItem("evalx_sess_teacher");
     const savedAdmin = sessionStorage.getItem("evalx_sess_admin");
 
-    if (savedStudent) {
-      setStudentSession(JSON.parse(savedStudent));
+    if (savedStudent && token) {
+      try {
+        setStudentSession(JSON.parse(savedStudent));
+      } catch {
+        sessionStorage.removeItem("evalx_sess_student");
+      }
     }
-    if (savedTeacher) {
-      const parsedTeacher = JSON.parse(savedTeacher);
-      setTeacherSession(parsedTeacher);
-      axios.get(`${API_BASE}/teachers/status/${parsedTeacher.email}`)
-        .then((res) => {
-          const fresh = res.data.teacher;
-          setTeacherSession(fresh);
-          sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(fresh));
-        })
-        .catch(() => {});
+    if (savedTeacher && token) {
+      try {
+        const parsedTeacher = JSON.parse(savedTeacher);
+        setTeacherSession(parsedTeacher);
+        apiClient.get("/teachers/status/me")
+          .then((res) => {
+            if (res.data?.token) setAuthToken(res.data.token);
+            const fresh = res.data?.teacher;
+            if (fresh) {
+              setTeacherSession(fresh);
+              sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(fresh));
+            }
+          })
+          .catch((err) => {
+            if (err?.response?.status === 401) {
+              sessionStorage.removeItem("evalx_sess_teacher");
+              clearAuthToken();
+              setTeacherSession(null);
+            }
+          });
+      } catch {
+        sessionStorage.removeItem("evalx_sess_teacher");
+      }
     }
-    if (savedAdmin) {
+    if (savedAdmin && token) {
       setAdminSession(true);
     }
 
@@ -99,29 +135,8 @@ function App() {
   };
 
   const handleOpenSettings = () => {
-    setModalInputKey(apiKey);
+    checkAiStatus();
     setShowSettingsModal(true);
-  };
-
-  const handleSaveApiKey = () => {
-    if (modalInputKey.trim()) {
-      localStorage.setItem("evalx_api_key", modalInputKey.trim());
-      setApiKey(modalInputKey.trim());
-      showBrutalAlert("Nvidia API key saved successfully.");
-    } else {
-      localStorage.removeItem("evalx_api_key");
-      setApiKey("");
-      showBrutalAlert("Nvidia API key removed.");
-    }
-    setShowSettingsModal(false);
-  };
-
-  const handleClearApiKey = () => {
-    localStorage.removeItem("evalx_api_key");
-    setApiKey("");
-    setModalInputKey("");
-    showBrutalAlert("Nvidia API configuration cleared.");
-    setShowSettingsModal(false);
   };
 
   const handleLogout = (role) => {
@@ -135,24 +150,29 @@ function App() {
       sessionStorage.removeItem("evalx_sess_admin");
       setAdminSession(false);
     }
+    clearAuthToken();
     navigateTo("#home");
   };
 
   const handleFooterReset = () => {
-    showBrutalConfirm("This will clear all registered students, teachers, configurations and reset the database. Proceed?", async () => {
+    if (!adminSession) {
+      showBrutalAlert("Administrator authentication is required to reset the database. Please log in via the Admin portal.");
+      return;
+    }
+    showBrutalConfirm("This will clear and re-seed the development database (requires ALLOW_SEED=true on the server). Proceed?", async () => {
       try {
-        await axios.post(`${API_BASE}/seed`);
+        await apiClient.post("/seed");
         sessionStorage.clear();
-        localStorage.removeItem("evalx_api_key");
+        clearAuthToken();
         setStudentSession(null);
         setTeacherSession(null);
         setAdminSession(false);
-        setApiKey("");
         showBrutalAlert("Database reset and seeded successfully.", () => {
           window.location.reload();
         });
       } catch (error) {
-        showBrutalAlert("Failed to reset database.");
+        const msg = error?.response?.data?.error || "Database reset is disabled or failed.";
+        showBrutalAlert(msg);
       }
     });
   };
@@ -160,7 +180,7 @@ function App() {
   const renderActivePage = () => {
     switch (currentHash) {
       case "#home":
-        return <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} apiKey={apiKey} />;
+        return <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} aiConfigured={aiConfigured} />;
       case "#student-form":
         return (
           <StudentForm
@@ -177,11 +197,12 @@ function App() {
             student={studentSession}
             handleLogout={() => handleLogout("student")}
             handleOpenSettings={handleOpenSettings}
-            apiKey={apiKey}
+            aiConfigured={aiConfigured}
             showBrutalAlert={showBrutalAlert}
+            API_BASE={API_BASE}
           />
         ) : (
-          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} apiKey={apiKey} />
+          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} aiConfigured={aiConfigured} />
         );
       case "#teacher-signup":
         return (
@@ -203,7 +224,7 @@ function App() {
             API_BASE={API_BASE}
           />
         ) : (
-          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} apiKey={apiKey} />
+          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} aiConfigured={aiConfigured} />
         );
       case "#teacher-dashboard":
         return teacherSession && teacherSession.status === "approved" ? (
@@ -213,10 +234,10 @@ function App() {
             showBrutalAlert={showBrutalAlert}
             showBrutalConfirm={showBrutalConfirm}
             API_BASE={API_BASE}
-            apiKey={apiKey}
+            aiConfigured={aiConfigured}
           />
         ) : (
-          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} apiKey={apiKey} />
+          <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} aiConfigured={aiConfigured} />
         );
       case "#admin-login":
         return (
@@ -238,7 +259,7 @@ function App() {
           <AdminLogin navigateTo={navigateTo} setAdminSession={setAdminSession} API_BASE={API_BASE} />
         );
       default:
-        return <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} apiKey={apiKey} />;
+        return <Home navigateTo={navigateTo} handleOpenSettings={handleOpenSettings} aiConfigured={aiConfigured} />;
     }
   };
 
@@ -287,9 +308,9 @@ function App() {
 
         <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", cursor: "pointer" }} onClick={handleOpenSettings}>
-            <span className={`api-key-indicator ${apiKey ? "configured" : "not-configured"}`}></span>
+            <span className={`api-key-indicator ${aiConfigured ? "configured" : "not-configured"}`}></span>
             <span style={{ fontSize: "0.75rem", fontFamily: "var(--font-brutal-mono)", fontWeight: "bold" }}>
-              {apiKey ? "Nvidia NIM Active" : "Local Engine"}
+              {aiConfigured ? "Nvidia NIM Active" : "Local Engine"}
             </span>
           </div>
           <a
@@ -352,36 +373,33 @@ function App() {
           <div className="brutal-modal-backdrop" onClick={() => setShowSettingsModal(false)}></div>
           <div className="brutal-modal-window">
             <div className="brutal-modal-header">
-              <h3 style={{ fontSize: "1.25rem" }}>Nvidia NIM Token Settings</h3>
+              <h3 style={{ fontSize: "1.25rem" }}>AI Engine Status</h3>
               <button className="brutal-btn" onClick={() => setShowSettingsModal(false)} style={{ padding: "0.2rem 0.5rem", fontSize: "1rem", boxShadow: "none" }}>&times;</button>
             </div>
             <div className="brutal-modal-body">
-              <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", marginBottom: "1.5rem" }}>
-                Provide your Nvidia Developer NIM token key to activate deep scholastic Llama-3 parsing computations.
+              <p style={{ fontSize: "0.9rem", color: "var(--text-secondary)", marginBottom: "1.25rem" }}>
+                For security, AI provider keys are stored exclusively on the backend server and are never saved in or sent from your browser.
               </p>
-              <div style={{ marginBottom: "1.5rem" }}>
-                <label className="brutal-label" htmlFor="input-api-key">Nvidia NIM Token</label>
-                <input
-                  type="password"
-                  id="input-api-key"
-                  className="brutal-input"
-                  value={modalInputKey}
-                  onChange={(e) => setModalInputKey(e.target.value)}
-                  placeholder="nvapi-................................"
-                />
+              <div style={{ border: "var(--border-width) solid var(--border-brutal)", background: aiConfigured ? "var(--color-green)" : "var(--color-yellow)", padding: "1.25rem", fontSize: "0.85rem", borderRadius: "12px", boxShadow: "4px 4px 0 #000", marginBottom: "1.25rem" }}>
+                <p style={{ fontWeight: 800, color: "#000", marginBottom: "0.4rem" }}>
+                  Status: {aiConfigured ? "Connected (Server-side Nvidia NIM)" : "Offline (Using Local Engine Fallback)"}
+                </p>
+                <p style={{ fontFamily: "var(--font-brutal-mono)", fontSize: "0.78rem", color: "#000" }}>
+                  Default Model: {aiModelName}
+                </p>
               </div>
               <div style={{ border: "var(--border-width) solid var(--border-brutal)", background: "var(--bg-brutal)", padding: "1.25rem", fontSize: "0.85rem", borderRadius: "12px", boxShadow: "4px 4px 0 #000" }}>
-                <p style={{ fontWeight: 700, color: "#000" }}>How to obtain a free key:</p>
+                <p style={{ fontWeight: 700, color: "#000" }}>Server Configuration:</p>
                 <ol style={{ paddingLeft: "1.25rem", color: "var(--text-secondary)", marginTop: "0.5rem" }}>
-                  <li>Visit the <a href="https://build.nvidia.com/" target="_blank" rel="noopener noreferrer" style={{ color: "var(--text-primary)", textDecoration: "underline", fontWeight: 700 }}>Nvidia Developer NIM console</a>.</li>
-                  <li>Claim free compute credits.</li>
-                  <li>Copy and paste your generated token key above.</li>
+                  <li>Obtain a key from the <a href="https://build.nvidia.com/" target="_blank" rel="noopener noreferrer" style={{ color: "var(--text-primary)", textDecoration: "underline", fontWeight: 700 }}>Nvidia Developer NIM console</a>.</li>
+                  <li>Set <code>NVIDIA_API_KEY</code> in <code>backend/.env</code>.</li>
+                  <li>Restart the backend server and click Refresh Status.</li>
                 </ol>
               </div>
             </div>
             <div className="brutal-modal-footer">
-              <button className="brutal-btn" onClick={handleClearApiKey} style={{ background: "#fff" }}>Clear Key</button>
-              <button className="brutal-btn brutal-btn-dark" onClick={handleSaveApiKey}>Confirm Key</button>
+              <button className="brutal-btn" onClick={checkAiStatus} style={{ background: "#fff" }}>Refresh Status</button>
+              <button className="brutal-btn brutal-btn-dark" onClick={() => setShowSettingsModal(false)}>Close</button>
             </div>
           </div>
         </div>

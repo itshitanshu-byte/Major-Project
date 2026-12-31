@@ -1,10 +1,11 @@
 import React from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage, setAuthToken } from "../utils/api";
 
-function TeacherPending({ teacher, setTeacherSession, handleLogout, navigateTo, showBrutalAlert, API_BASE }) {
+function TeacherPending({ teacher, setTeacherSession, handleLogout, navigateTo, showBrutalAlert }) {
   const handleCheckStatus = async () => {
     try {
-      const res = await axios.get(`${API_BASE}/teachers/status/${teacher.email}`);
+      const res = await apiClient.get("/teachers/status/me");
+      if (res.data?.token) setAuthToken(res.data.token);
       const fresh = res.data.teacher;
       setTeacherSession(fresh);
       sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(fresh));
@@ -13,11 +14,13 @@ function TeacherPending({ teacher, setTeacherSession, handleLogout, navigateTo, 
         showBrutalAlert("Congratulations! Your registration has been approved by the Administrator.", () => {
           navigateTo("#teacher-dashboard");
         });
+      } else if (fresh.status === "rejected") {
+        showBrutalAlert("Your registration request was declined by the administrator.");
       } else {
         showBrutalAlert("Request remains pending verification. Please contact the administrator.");
       }
     } catch (error) {
-      showBrutalAlert("Failed to fetch validation status. Please try again.");
+      showBrutalAlert(extractErrorMessage(error, "Failed to fetch validation status. Please try again."));
     }
   };
 

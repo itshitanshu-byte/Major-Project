@@ -1,19 +1,35 @@
 import React, { useState, useEffect } from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage } from "../utils/api";
 
-function AdminDashboard({ handleLogout, showBrutalAlert, showBrutalConfirm, API_BASE }) {
+function AdminDashboard({ handleLogout, showBrutalAlert, showBrutalConfirm }) {
   const [teachers, setTeachers] = useState([]);
   const [totalStudents, setTotalStudents] = useState(0);
+  const [stats, setStats] = useState(null);
+  const [departments, setDepartments] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [activeTab, setActiveTab] = useState("overview");
+  const [deptName, setDeptName] = useState("");
+  const [deptCode, setDeptCode] = useState("");
+  const [deptDesc, setDeptDesc] = useState("");
 
   const fetchAdminData = async () => {
     try {
-      const resTeachers = await axios.get(`${API_BASE}/admin/teachers`);
+      const [resTeachers, resDashboard, resDepts] = await Promise.all([
+        apiClient.get("/admin/teachers"),
+        apiClient.get("/admin/dashboard"),
+        apiClient.get("/admin/departments")
+      ]);
       setTeachers(resTeachers.data);
-
-      const resStudents = await axios.get(`${API_BASE}/students`);
-      setTotalStudents(resStudents.data.length);
+      setStats(resDashboard.data?.stats || null);
+      setAuditLogs(resDashboard.data?.recentAuditLogs || []);
+      setTotalStudents(resDashboard.data?.stats?.totalStudents ?? 0);
+      setDepartments(resDepts.data || []);
     } catch (error) {
-      showBrutalAlert("Failed to fetch administrator data.");
+      if (error?.response?.status === 401 || error?.response?.status === 403) {
+        showBrutalAlert("Your administrator session has expired. Please log in again.", handleLogout);
+      } else {
+        showBrutalAlert(extractErrorMessage(error, "Failed to fetch administrator data."));
+      }
     }
   };
 
@@ -21,24 +37,50 @@ function AdminDashboard({ handleLogout, showBrutalAlert, showBrutalConfirm, API_
     fetchAdminData();
   }, []);
 
+  const handleCreateDepartment = async (e) => {
+    e.preventDefault();
+    try {
+      await apiClient.post("/admin/departments", { name: deptName, code: deptCode, description: deptDesc });
+      setDeptName("");
+      setDeptCode("");
+      setDeptDesc("");
+      showBrutalAlert("Department created successfully.");
+      fetchAdminData();
+    } catch (error) {
+      showBrutalAlert(extractErrorMessage(error, "Failed to create department."));
+    }
+  };
+
+  const handleDeleteDepartment = (id, name) => {
+    showBrutalConfirm(`Delete department "${name}"? This is blocked if records reference it.`, async () => {
+      try {
+        await apiClient.delete(`/admin/departments/${id}`);
+        showBrutalAlert("Department deleted.");
+        fetchAdminData();
+      } catch (error) {
+        showBrutalAlert(extractErrorMessage(error, "Failed to delete department."));
+      }
+    });
+  };
+
   const handleApprove = async (email, name) => {
     try {
-      await axios.put(`${API_BASE}/admin/teachers/${email}/approve`);
+      await apiClient.put(`/admin/teachers/${encodeURIComponent(email)}/approve`);
       showBrutalAlert(`Success: Approved registration for ${name}.`);
       fetchAdminData();
     } catch (error) {
-      showBrutalAlert("Failed to approve teacher.");
+      showBrutalAlert(extractErrorMessage(error, "Failed to approve teacher."));
     }
   };
 
   const handleReject = async (email) => {
     showBrutalConfirm("Are you sure you want to decline this registration request?", async () => {
       try {
-        await axios.delete(`${API_BASE}/admin/teachers/${email}`);
+        await apiClient.delete(`/admin/teachers/${encodeURIComponent(email)}`);
         showBrutalAlert("Verification request rejected.");
         fetchAdminData();
       } catch (error) {
-        showBrutalAlert("Failed to reject request.");
+        showBrutalAlert(extractErrorMessage(error, "Failed to reject request."));
       }
     });
   };
@@ -55,7 +97,9 @@ function AdminDashboard({ handleLogout, showBrutalAlert, showBrutalConfirm, API_
           <p style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>ADMINISTRATOR</p>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-          <div className="nav-item active">⚙️ DEPLOYMENT</div>
+          <div className={`nav-item ${activeTab === "overview" ? "active" : ""}`} onClick={() => setActiveTab("overview")} style={{ cursor: "pointer" }}>⚙️ DEPLOYMENT</div>
+          <div className={`nav-item ${activeTab === "departments" ? "active" : ""}`} onClick={() => setActiveTab("departments")} style={{ cursor: "pointer" }}>🏛️ DEPARTMENTS</div>
+          <div className={`nav-item ${activeTab === "audit" ? "active" : ""}`} onClick={() => setActiveTab("audit")} style={{ cursor: "pointer" }}>🧾 AUDIT LOGS</div>
           <div className="nav-item nav-item-danger" onClick={handleLogout} style={{ marginTop: "4rem" }}>
             🚪 EXIT CONTROL
           </div>
@@ -89,7 +133,82 @@ function AdminDashboard({ handleLogout, showBrutalAlert, showBrutalConfirm, API_
               </p>
             </div>
           </div>
+          {stats && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem", marginTop: "1rem", fontSize: "0.8rem", fontFamily: "var(--font-brutal-mono)" }}>
+              <span>Departments: <b>{stats.departmentsCount}</b></span>
+              <span>Subjects: <b>{stats.subjectsCount}</b></span>
+              <span>AI Reports: <b>{stats.aiReportsCount}</b></span>
+            </div>
+          )}
         </div>
+
+        {activeTab === "departments" && (
+          <div className="dashboard-panel">
+            <h3 style={{ fontSize: "1.5rem", marginBottom: "1rem", textTransform: "none" }}>Department Management</h3>
+            <form onSubmit={handleCreateDepartment} style={{ display: "grid", gridTemplateColumns: "1fr 140px 1fr auto", gap: "0.75rem", marginBottom: "1.5rem", alignItems: "end" }}>
+              <input className="brutal-input" placeholder="Department Name" value={deptName} onChange={(e) => setDeptName(e.target.value)} required />
+              <input className="brutal-input" placeholder="Code (e.g. CSE)" value={deptCode} onChange={(e) => setDeptCode(e.target.value)} required />
+              <input className="brutal-input" placeholder="Description (optional)" value={deptDesc} onChange={(e) => setDeptDesc(e.target.value)} />
+              <button type="submit" className="brutal-btn brutal-btn-dark">Add Dept</button>
+            </form>
+            {departments.length === 0 ? (
+              <p style={{ color: "var(--text-muted)", fontWeight: 700 }}>No departments configured yet.</p>
+            ) : (
+              <table className="data-table" style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                <thead>
+                  <tr style={{ borderBottom: "3px solid var(--border-brutal)", fontFamily: "var(--font-brutal-mono)", fontSize: "0.8rem" }}>
+                    <th style={{ padding: "0.75rem" }}>CODE</th>
+                    <th style={{ padding: "0.75rem" }}>NAME</th>
+                    <th style={{ padding: "0.75rem" }}>DESCRIPTION</th>
+                    <th style={{ padding: "0.75rem" }}>ACTION</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {departments.map((d) => (
+                    <tr key={d._id}>
+                      <td><b>{d.code}</b></td>
+                      <td>{d.name}</td>
+                      <td>{d.description || "—"}</td>
+                      <td>
+                        <button className="brutal-btn" onClick={() => handleDeleteDepartment(d._id, d.name)} style={{ padding: "0.3rem 0.65rem", fontSize: "0.75rem", background: "var(--color-danger)", boxShadow: "none" }}>Delete</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {activeTab === "audit" && (
+          <div className="dashboard-panel">
+            <h3 style={{ fontSize: "1.5rem", marginBottom: "1rem", textTransform: "none" }}>Recent Audit Logs</h3>
+            {auditLogs.length === 0 ? (
+              <p style={{ color: "var(--text-muted)", fontWeight: 700 }}>No audit events recorded yet.</p>
+            ) : (
+              <table className="data-table" style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                <thead>
+                  <tr style={{ borderBottom: "3px solid var(--border-brutal)", fontFamily: "var(--font-brutal-mono)", fontSize: "0.8rem" }}>
+                    <th style={{ padding: "0.75rem" }}>TIME</th>
+                    <th style={{ padding: "0.75rem" }}>ACTOR</th>
+                    <th style={{ padding: "0.75rem" }}>ACTION</th>
+                    <th style={{ padding: "0.75rem" }}>RESOURCE</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((log) => (
+                    <tr key={log._id}>
+                      <td>{new Date(log.createdAt).toLocaleString()}</td>
+                      <td>{log.actorEmail || log.actorRole || "system"}</td>
+                      <td><span className="badge badge-primary">{log.action}</span></td>
+                      <td>{log.resource}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
 
         <div className="dashboard-panel">
           <h3 style={{ fontSize: "1.5rem", marginBottom: "1.5rem", textTransform: "none" }}>Pending Validation Requests</h3>

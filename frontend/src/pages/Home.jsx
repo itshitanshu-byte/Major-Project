@@ -5,7 +5,7 @@ import collaborativeLearning from "../assets/collaborative_learning.png";
 
 gsap.registerPlugin(ScrollTrigger);
 
-function Home({ navigateTo, handleOpenSettings, apiKey }) {
+function Home({ navigateTo }) {
   const revealRef = useRef(null);
   const heroTitleRef = useRef(null);
   const heroSubRef = useRef(null);

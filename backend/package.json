@@ -6,7 +6,12 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test:security": "node tests/phase1-security.test.js",
+    "test:phase2": "node tests/phase2-architecture.test.js",
+    "test:phase3": "node tests/phase3-student-portal.test.js",
+    "test:platform": "node tests/phase4-8-platform.test.js",
+    "test:faculty": "node tests/faculty-workspace.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -14,6 +19,7 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "^8.3.1"
+    "mongoose": "^8.3.1",
+    "multer": "^2.5.0"
   }
 }

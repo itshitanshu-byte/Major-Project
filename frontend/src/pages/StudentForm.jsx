@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage, setAuthToken } from "../utils/api";
 import { EXCEL_STUDENTS } from "../data/StudentRecords";
 
 const BRANCH_SUBJECTS = {
@@ -422,16 +422,16 @@ function StudentForm({ navigateTo, setStudentSession, showBrutalAlert, showBruta
     };
 
     try {
-      const res = await axios.post(`${API_BASE}/students`, payload);
-      const studentData = res.data || payload;
+      const res = await apiClient.post("/students", payload);
+      const studentData = res.data?.student || res.data;
+      if (res.data?.token) {
+        setAuthToken(res.data.token);
+      }
       sessionStorage.setItem("evalx_sess_student", JSON.stringify(studentData));
       setStudentSession(studentData);
       navigateTo("#student-dashboard");
     } catch (error) {
-      console.warn("Backend notice, proceeding with client session:", error);
-      sessionStorage.setItem("evalx_sess_student", JSON.stringify(payload));
-      setStudentSession(payload);
-      navigateTo("#student-dashboard");
+      showBrutalAlert(extractErrorMessage(error, "Failed to save student record to the database. Please try again."));
     }
   };
 

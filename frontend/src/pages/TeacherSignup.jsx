@@ -1,7 +1,7 @@
 import React, { useState } from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage, setAuthToken } from "../utils/api";
 
-function TeacherSignup({ navigateTo, setTeacherSession, showBrutalAlert, API_BASE }) {
+function TeacherSignup({ navigateTo, setTeacherSession, showBrutalAlert }) {
   const [isLoginMode, setIsLoginMode] = useState(false);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -14,20 +14,22 @@ function TeacherSignup({ navigateTo, setTeacherSession, showBrutalAlert, API_BAS
     e.preventDefault();
     if (isLoginMode) {
       try {
-        const res = await axios.post(`${API_BASE}/teachers/login`, { email, password });
-        setTeacherSession(res.data);
-        sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(res.data));
-        if (res.data.status === "approved") {
+        const res = await apiClient.post("/teachers/login", { email, password });
+        const { teacher, token } = res.data;
+        setAuthToken(token);
+        setTeacherSession(teacher);
+        sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(teacher));
+        if (teacher.status === "approved") {
           navigateTo("#teacher-dashboard");
         } else {
           navigateTo("#teacher-pending");
         }
       } catch (error) {
-        showBrutalAlert("Login failed. Check your email and password.");
+        showBrutalAlert(extractErrorMessage(error, "Login failed. Check your email and password."));
       }
     } else {
       try {
-        const res = await axios.post(`${API_BASE}/teachers/signup`, {
+        const res = await apiClient.post("/teachers/signup", {
           name,
           email,
           password,
@@ -35,11 +37,13 @@ function TeacherSignup({ navigateTo, setTeacherSession, showBrutalAlert, API_BAS
           branch,
           group
         });
-        setTeacherSession(res.data);
-        sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(res.data));
+        const { teacher, token } = res.data;
+        setAuthToken(token);
+        setTeacherSession(teacher);
+        sessionStorage.setItem("evalx_sess_teacher", JSON.stringify(teacher));
         navigateTo("#teacher-pending");
       } catch (error) {
-        showBrutalAlert(error.response?.data?.error || "Registration failed. Try again.");
+        showBrutalAlert(extractErrorMessage(error, "Registration failed. Try again."));
       }
     }
   };

@@ -1,5 +1,10 @@
 import React, { useState, useEffect } from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage } from "../utils/api";
+import { escapeHtml, sanitizeHtml } from "../utils/sanitize";
+import { LessonPlannerPanel, SyllabusPanel, GradebookPanel, TimetablePanel } from "../components/teacher/AcademicManagementTabs";
+import { QuestionPaperPanel, AnswerEvaluatorPanel, LectureAssistantPanel, ClassAnalyzerPanel } from "../components/teacher/AiIntelligenceTabs";
+import { DoubtsPanel, ForumPanel, CounsellingPanel } from "../components/teacher/CommunicationTabs";
+import { FacultyProfilePanel, WorkloadPanel, LeavePanel, ResourceLibraryPanel, FacultyReportsPanel } from "../components/teacher/FacultyWorkspaceTabs";
 
 const REMEDIAL_GUIDES = {
   "Mathematics - I": {
@@ -65,28 +70,38 @@ const DEFAULT_GUIDE = {
   resources: "NPTEL Courses, GeeksforGeeks, textbooks recommended in your syllabus."
 };
 
-function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalConfirm, API_BASE, apiKey }) {
+function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalConfirm, aiConfigured }) {
   const [students, setStudents] = useState([]);
   const [targetSize, setTargetSize] = useState(30);
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [aiReport, setAiReport] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState("overview");
+  const [riskSummary, setRiskSummary] = useState(null);
 
   const groupKey = `${teacher.college}_${teacher.branch}_${teacher.group}`;
 
   const fetchDashboardData = async () => {
     try {
-      const resStudents = await axios.get(`${API_BASE}/students`, {
-        params: { college: teacher.college, branch: teacher.branch, group: teacher.group }
-      });
+      const [resStudents, resTarget, resRisk] = await Promise.all([
+        apiClient.get("/students", {
+          params: { college: teacher.college, branch: teacher.branch, group: teacher.group }
+        }),
+        apiClient.get(`/teachers/target/${encodeURIComponent(groupKey)}`),
+        apiClient.get("/teachers/at-risk-students")
+      ]);
       setStudents(resStudents.data);
 
-      const resTarget = await axios.get(`${API_BASE}/teachers/target/${groupKey}`);
       if (resTarget.data && resTarget.data.target) {
         setTargetSize(resTarget.data.target);
       }
+      setRiskSummary(resRisk.data || null);
     } catch (error) {
-      showBrutalAlert("Failed to load dashboard data.");
+      if (error?.response?.status === 401 || error?.response?.status === 403) {
+        showBrutalAlert(extractErrorMessage(error, "Session expired or unauthorized."), handleLogout);
+      } else {
+        showBrutalAlert(extractErrorMessage(error, "Failed to load dashboard data."));
+      }
     }
   };
 
@@ -95,18 +110,18 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
   }, []);
 
   const handleSaveTarget = async () => {
-    const val = parseInt(targetSize);
-    if (isNaN(val) || val < 1) {
-      showBrutalAlert("Please enter a valid capacity count.");
+    const val = parseInt(targetSize, 10);
+    if (isNaN(val) || val < 1 || val > 500) {
+      showBrutalAlert("Please enter a valid capacity count between 1 and 500.");
       return;
     }
 
     try {
-      await axios.post(`${API_BASE}/teachers/target`, { groupKey, target: val });
+      await apiClient.post("/teachers/target", { groupKey, target: val });
       showBrutalAlert("Capacity threshold updated in database.");
       fetchDashboardData();
     } catch (error) {
-      showBrutalAlert("Failed to save capacity limit.");
+      showBrutalAlert(extractErrorMessage(error, "Failed to save capacity limit."));
     }
   };
 
@@ -115,88 +130,64 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
     setAiReport("");
     setAiLoading(true);
 
-    if (!apiKey) {
-      setTimeout(() => {
-        setAiReport(generateLocalRemedialReport(student));
-        setAiLoading(false);
-      }, 600);
+    if (!aiConfigured) {
+      setAiReport(generateLocalRemedialReport(student));
+      setAiLoading(false);
       return;
     }
 
     try {
-      let docText = `Tenth Grade: ${student.marks.tenth.score}% (${student.marks.tenth.board})\n`;
-      if (student.timeline.twelfth) {
-        docText += `Twelfth Grade: ${student.marks.twelfth.score}% (${student.marks.twelfth.board})\n`;
+      let docText = `Tenth Grade: ${student.marks.tenth?.score ?? "N/A"}% (${student.marks.tenth?.board || "N/A"})\n`;
+      if (student.timeline?.twelfth) {
+        docText += `Twelfth Grade: ${student.marks.twelfth?.score ?? "N/A"}% (${student.marks.twelfth?.board || "N/A"})\n`;
       }
-      if (student.timeline.diploma) {
-        docText += `Diploma: ${student.marks.diploma.score}% in ${student.marks.diploma.stream}. Declared weakness: ${student.marks.diploma.weak}\n`;
+      if (student.timeline?.diploma) {
+        docText += `Diploma: ${student.marks.diploma?.score ?? "N/A"}% in ${student.marks.diploma?.stream || "N/A"}. Declared weakness: ${student.marks.diploma?.weak || "None"}\n`;
       }
       docText += `B.Tech Semester Records:\n`;
-      student.marks.btech.forEach(s => {
+      (student.marks.btech || []).forEach(s => {
         docText += `- Sem ${s.sem}:\n`;
-        s.subjects.forEach(sub => {
+        (s.subjects || []).forEach(sub => {
           docText += `  * ${sub.name}: ${sub.score}/100\n`;
         });
       });
 
-      // Robust Multi-tier Nvidia AI Caller (Bypasses Browser CORS)
-      let content = "";
-      try {
-        const res = await axios.post("/api/ai/chat", {
-          apiKey,
-          model: "meta/llama-3.1-70b-instruct",
-          messages: [
-            {
-              role: "system",
-              content: "You are evalX academic cognitive guidance assistant. Analyze student marks and compile a highly structured, encouraging, and detailed academic remediation report. Identify weak subjects specifically. Highlight key topics they should review, advise actionable study actions, and recommend high quality online resources. Output in clean HTML formatting (h4, p, ul, li, strong) suitable for direct div rendering."
-            },
-            {
-              role: "user",
-              content: `Student Academic Profile:\nName: ${student.name}\nBranch: ${student.branch}\nCGPA: ${student.cgpa}\nWeak subjects: ${JSON.stringify(student.weakSubjects)}\nMarks:\n${docText}`
-            }
-          ],
-          temperature: 0.2,
-          max_tokens: 1200
-        });
-        content = res.data?.choices?.[0]?.message?.content || "";
-      } catch (err1) {
-        const res2 = await axios.post("/nvidia-api/v1/chat/completions", {
-          model: "meta/llama-3.1-70b-instruct",
-          messages: [
-            {
-              role: "system",
-              content: "You are evalX academic cognitive guidance assistant. Analyze student marks and compile a highly structured, encouraging, and detailed academic remediation report. Output in clean HTML formatting."
-            },
-            {
-              role: "user",
-              content: `Student Academic Profile:\nName: ${student.name}\nBranch: ${student.branch}\nCGPA: ${student.cgpa}\nWeak subjects: ${JSON.stringify(student.weakSubjects)}\nMarks:\n${docText}`
-            }
-          ],
-          temperature: 0.2,
-          max_tokens: 1200
-        }, {
-          headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Content-Type": "application/json"
+      const res = await apiClient.post("/ai/chat", {
+        model: "meta/llama-3.1-70b-instruct",
+        messages: [
+          {
+            role: "system",
+            content: "You are evalX academic cognitive guidance assistant. Analyze student marks and compile a highly structured, encouraging, and detailed academic remediation report. Identify weak subjects specifically. Highlight key topics they should review, advise actionable study actions, and recommend high quality online resources. Never invent marks or records. Output in clean HTML formatting (h4, p, ul, li, strong) suitable for direct div rendering."
+          },
+          {
+            role: "user",
+            content: `Student Academic Profile:\nName: ${student.name}\nBranch: ${student.branch}\nCGPA: ${student.cgpa}\nWeak subjects: ${JSON.stringify(student.weakSubjects)}\nMarks:\n${docText}`
           }
-        });
-        content = res2.data?.choices?.[0]?.message?.content || "";
+        ],
+        temperature: 0.2,
+        max_tokens: 1200
+      });
+
+      const content = res.data?.choices?.[0]?.message?.content || "";
+      if (!content) {
+        throw new Error("Empty response from AI provider.");
       }
 
-      let html = content.replace(/```html/g, "").replace(/```/g, "").trim();
+      const safeHtml = sanitizeHtml(content.replace(/```html/gi, "").replace(/```/g, "").trim());
       setAiReport(`
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1rem; display:flex; justify-content:space-between; align-items:center;">
           <span class="badge badge-success">✨ Verified Nvidia AI Inference</span>
           <span style="font-size:0.75rem; color:var(--text-muted);">Model: Llama 3.1 70B</span>
         </div>
-        <div class="ai-report-body">${html}</div>
+        <div class="ai-report-body">${safeHtml}</div>
       `);
     } catch (error) {
+      const errMsg = escapeHtml(extractErrorMessage(error, "AI service unavailable."));
       setAiReport(`
         <div class="glass-card" style="border-color:rgba(239,68,68,0.3); background:rgba(239,68,68,0.05); margin-bottom:1rem;">
-          <h4 style="color:var(--color-danger)">⚠️ Nvidia API connection failed</h4>
+          <h4 style="color:var(--color-danger)">⚠️ Nvidia AI request failed</h4>
           <p class="text-secondary mt-1" style="font-size:0.85rem;">
-            Failed to connect to Nvidia NIM servers: "${error.message}". Falling back to local engine:
+            ${errMsg} Showing local rule-based fallback report instead:
           </p>
         </div>
         ${generateLocalRemedialReport(student)}
@@ -207,6 +198,7 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
   };
 
   const generateLocalRemedialReport = (st) => {
+    const safeName = escapeHtml(st.name);
     if (st.weakSubjects.length === 0) {
       return `
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1rem;">
@@ -222,19 +214,19 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
       const guideObj = REMEDIAL_GUIDES[weak.name] || DEFAULT_GUIDE;
       guidesHtml += `
         <div class="glass-card mb-4" style="border-color: rgba(245, 158, 11, 0.15); background:rgba(0,0,0,0.15); margin-bottom:1rem;">
-          <h4 style="color:var(--color-warning);">${weak.name}</h4>
-          <p style="font-size:0.85rem; color:#f87171;">Flag: ${weak.reason}</p>
+          <h4 style="color:var(--color-warning);">${escapeHtml(weak.name)}</h4>
+          <p style="font-size:0.85rem; color:#f87171;">Flag: ${escapeHtml(weak.reason)}</p>
           <div class="mt-3">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Core Subtopics:</strong>
-            <p style="font-size:0.9rem;" class="mt-1">${guideObj.focus}</p>
+            <p style="font-size:0.9rem;" class="mt-1">${escapeHtml(guideObj.focus)}</p>
           </div>
           <div class="mt-2">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Weekly Action Steps:</strong>
-            <p style="font-size:0.9rem;" class="mt-1">${guideObj.guide}</p>
+            <p style="font-size:0.9rem;" class="mt-1">${escapeHtml(guideObj.guide)}</p>
           </div>
           <div class="mt-2">
             <strong style="font-size:0.85rem; color:var(--text-secondary);">Resource Repositories:</strong>
-            <p style="font-size:0.85rem; color:var(--color-secondary);" class="mt-1">${guideObj.resources}</p>
+            <p style="font-size:0.85rem; color:var(--color-secondary);" class="mt-1">${escapeHtml(guideObj.resources)}</p>
           </div>
         </div>
       `;
@@ -243,9 +235,9 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
     return `
       <div style="border-bottom:1px solid rgba(255,255,255,0.05); padding-bottom:0.75rem; margin-bottom:1.5rem; display:flex; justify-content:space-between; align-items:center;">
         <span class="badge badge-secondary">🧠 evalX Local Cognitive Module</span>
-        <span style="font-size:0.75rem; color:var(--text-muted);">Simulated Nvidia Advisor</span>
+        <span style="font-size:0.75rem; color:var(--text-muted);">Offline Rule-Based Fallback</span>
       </div>
-      <h4>Remedial Study Roadmap for ${st.name}</h4>
+      <h4>Remedial Study Roadmap for ${safeName}</h4>
       <p class="mb-4">The academic analysis engine identified <strong>${st.weakSubjects.length} focus targets</strong> requiring curriculum alignment:</p>
       <div class="remedial-guides-container">${guidesHtml}</div>
     `;
@@ -282,13 +274,60 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
             {teacher.college} | Branch {teacher.branch} | Group {teacher.group}
           </p>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-          <div className="nav-item active">👥 STUDENT ROSTER</div>
-          <div className="nav-item nav-item-danger" onClick={handleLogout} style={{ marginTop: "4rem" }}>🚪 SIGN OUT</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", maxHeight: "65vh", overflowY: "auto" }}>
+          <p className="mono-tag" style={{ fontSize: "0.68rem", margin: "0.4rem 0 0.15rem", color: "var(--text-muted)" }}>OVERVIEW</p>
+          <div className={`nav-item ${activeTab === "overview" ? "active" : ""}`} onClick={() => setActiveTab("overview")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>👥 Student Roster</div>
+
+          <p className="mono-tag" style={{ fontSize: "0.68rem", margin: "0.6rem 0 0.15rem", color: "var(--text-muted)" }}>ACADEMIC MANAGEMENT</p>
+          <div className={`nav-item ${activeTab === "lessons" ? "active" : ""}`} onClick={() => setActiveTab("lessons")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📅 Lesson Planner</div>
+          <div className={`nav-item ${activeTab === "syllabus" ? "active" : ""}`} onClick={() => setActiveTab("syllabus")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📚 Syllabus Tracker</div>
+          <div className={`nav-item ${activeTab === "gradebook" ? "active" : ""}`} onClick={() => setActiveTab("gradebook")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🧮 Digital Gradebook</div>
+          <div className={`nav-item ${activeTab === "timetable" ? "active" : ""}`} onClick={() => setActiveTab("timetable")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🕒 Faculty Timetable</div>
+
+          <p className="mono-tag" style={{ fontSize: "0.68rem", margin: "0.6rem 0 0.15rem", color: "var(--text-muted)" }}>ASSESSMENTS & AI</p>
+          <div className={`nav-item ${activeTab === "papers" ? "active" : ""}`} onClick={() => setActiveTab("papers")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📝 Question Papers</div>
+          <div className={`nav-item ${activeTab === "evaluator" ? "active" : ""}`} onClick={() => setActiveTab("evaluator")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>✅ Answer Evaluator</div>
+          <div className={`nav-item ${activeTab === "lecture" ? "active" : ""}`} onClick={() => setActiveTab("lecture")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🤖 Lecture Assistant</div>
+          <div className={`nav-item ${activeTab === "analyzer" ? "active" : ""}`} onClick={() => setActiveTab("analyzer")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📊 Class Analyzer</div>
+
+          <p className="mono-tag" style={{ fontSize: "0.68rem", margin: "0.6rem 0 0.15rem", color: "var(--text-muted)" }}>COMMUNICATION</p>
+          <div className={`nav-item ${activeTab === "doubts" ? "active" : ""}`} onClick={() => setActiveTab("doubts")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>❓ Student Doubts</div>
+          <div className={`nav-item ${activeTab === "forum" ? "active" : ""}`} onClick={() => setActiveTab("forum")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>💬 Discussion Forum</div>
+          <div className={`nav-item ${activeTab === "parents" ? "active" : ""}`} onClick={() => setActiveTab("parents")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>👪 Parent Comm.</div>
+          <div className={`nav-item ${activeTab === "counselling" ? "active" : ""}`} onClick={() => setActiveTab("counselling")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🔒 Counselling</div>
+
+          <p className="mono-tag" style={{ fontSize: "0.68rem", margin: "0.6rem 0 0.15rem", color: "var(--text-muted)" }}>FACULTY WORKSPACE</p>
+          <div className={`nav-item ${activeTab === "profile" ? "active" : ""}`} onClick={() => setActiveTab("profile")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🎓 Profile & Research</div>
+          <div className={`nav-item ${activeTab === "workload" ? "active" : ""}`} onClick={() => setActiveTab("workload")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>⚖️ Workload</div>
+          <div className={`nav-item ${activeTab === "leaves" ? "active" : ""}`} onClick={() => setActiveTab("leaves")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🌴 Leave Requests</div>
+          <div className={`nav-item ${activeTab === "resources" ? "active" : ""}`} onClick={() => setActiveTab("resources")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📂 Resource Library</div>
+          <div className={`nav-item ${activeTab === "reports" ? "active" : ""}`} onClick={() => setActiveTab("reports")} style={{ cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>📈 Faculty Reports</div>
+
+          <div className="nav-item nav-item-danger" onClick={handleLogout} style={{ marginTop: "1.25rem", cursor: "pointer", padding: "0.45rem 0.7rem", fontSize: "0.82rem" }}>🚪 SIGN OUT</div>
         </div>
       </aside>
 
       <section className="brutal-content-area">
+        {activeTab === "lessons" && <LessonPlannerPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "syllabus" && <SyllabusPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "gradebook" && <GradebookPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "timetable" && <TimetablePanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "papers" && <QuestionPaperPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "evaluator" && <AnswerEvaluatorPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "lecture" && <LectureAssistantPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "analyzer" && <ClassAnalyzerPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "doubts" && <DoubtsPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "forum" && <ForumPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "parents" && <CounsellingPanel showBrutalAlert={showBrutalAlert} recordType="parent_communication" />}
+        {activeTab === "counselling" && <CounsellingPanel showBrutalAlert={showBrutalAlert} recordType="counselling" />}
+        {activeTab === "profile" && <FacultyProfilePanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "workload" && <WorkloadPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "leaves" && <LeavePanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "resources" && <ResourceLibraryPanel showBrutalAlert={showBrutalAlert} />}
+        {activeTab === "reports" && <FacultyReportsPanel showBrutalAlert={showBrutalAlert} />}
+
+        {activeTab === "overview" && (
+        <>
         <div className="dashboard-panel">
           <span className="mono-tag" style={{ background: "var(--color-green)", border: "1px solid #000", padding: "0.1rem 0.4rem", borderRadius: "0.25rem" }}>
             // ASSIGNED COHORT LIMITS
@@ -324,6 +363,14 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
               </p>
             </div>
           </div>
+          {riskSummary && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem", marginTop: "1rem", fontSize: "0.8rem", fontFamily: "var(--font-brutal-mono)" }}>
+              <span>High Risk: <b style={{ color: "var(--color-danger)" }}>{riskSummary.highRiskCount}</b></span>
+              <span>Medium Risk: <b>{riskSummary.mediumRiskCount}</b></span>
+              <span>Low Risk: <b>{riskSummary.lowRiskCount}</b></span>
+              <span>Insufficient Data: <b>{riskSummary.insufficientDataCount}</b></span>
+            </div>
+          )}
         </div>
 
         <div className="dashboard-panel">
@@ -379,6 +426,8 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
             )}
           </div>
         </div>
+        </>
+        )}
       </section>
 
       {selectedStudent && (
@@ -458,7 +507,7 @@ function TeacherDashboard({ teacher, handleLogout, showBrutalAlert, showBrutalCo
                     <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Querying cloud models for study guidance roadmap...</p>
                   </div>
                 ) : (
-                  <div dangerouslySetInnerHTML={{ __html: aiReport }} style={{ fontSize: "0.85rem", fontFamily: "var(--font-brutal-mono)", lineHeight: 1.6, color: "var(--text-secondary)" }} />
+                  <div dangerouslySetInnerHTML={{ __html: sanitizeHtml(aiReport) }} style={{ fontSize: "0.85rem", fontFamily: "var(--font-brutal-mono)", lineHeight: 1.6, color: "var(--text-secondary)" }} />
                 )}
               </div>
             </div>

@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import axios from "axios";
+import { apiClient, extractErrorMessage, setAuthToken } from "../utils/api";
 
-function AdminLogin({ navigateTo, setAdminSession, API_BASE }) {
-  const [email, setEmail] = useState("admin@evalx.in");
+function AdminLogin({ navigateTo, setAdminSession }) {
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -10,14 +10,17 @@ function AdminLogin({ navigateTo, setAdminSession, API_BASE }) {
     e.preventDefault();
     setErrorMsg("");
     try {
-      const res = await axios.post(`${API_BASE}/admin/login`, { email, password });
-      if (res.data.success) {
+      const res = await apiClient.post("/admin/login", { email, password });
+      if (res.data?.success && res.data?.token) {
+        setAuthToken(res.data.token);
         setAdminSession(true);
         sessionStorage.setItem("evalx_sess_admin", "true");
         navigateTo("#admin-dashboard");
+      } else {
+        setErrorMsg("Authentication failed. Unexpected server response.");
       }
     } catch (error) {
-      setErrorMsg("Authentication failed. Invalid credentials.");
+      setErrorMsg(extractErrorMessage(error, "Authentication failed. Invalid credentials."));
     }
   };
 
@@ -76,6 +79,7 @@ function AdminLogin({ navigateTo, setAdminSession, API_BASE }) {
                   className="brutal-input"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Enter administrator email"
                   required
                 />
               </div>
